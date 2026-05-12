@@ -267,6 +267,7 @@ export class Orchestrator {
     input: string,
     onToken?: (token: string) => void,
     signal?: AbortSignal,
+    onToolActivity?: (activity: { tool: string; detail: string }) => void,
   ): Promise<string> {
     if (isFastPathCandidate(input)) {
       const allFiles = this.contextEngine.getAllFiles()
@@ -378,18 +379,29 @@ export class Orchestrator {
         for (const tc of streamResult.tool_calls) {
           const tool = getTool(tc.function.name)
           if (tool) {
+            const toolName = tc.function.name
             status.start('Running tool')
             try {
               const args = JSON.parse(tc.function.arguments || '{}')
               const result = await tool.handler(args)
               const truncated = result.length > 4000 ? result.slice(0, 4000) + '\n...(truncated)' : result
               this.session.messages.push({ role: 'tool', content: truncated, tool_call_id: tc.id })
-              onToken?.(`\n[${tc.function.name}] ${truncated.slice(0, 100)}${truncated.length > 100 ? '...' : ''}\n`)
+              status.stop()
+              if (toolName === 'read') {
+                onToolActivity?.({ tool: 'read', detail: (args.file_path || '') as string })
+              } else if (toolName === 'glob') {
+                const matchCount = result === '(no matches)' ? 0 : result.split('\n').length
+                onToolActivity?.({ tool: 'glob', detail: `"${args.pattern}" (${matchCount} match${matchCount !== 1 ? 'es' : ''})` })
+              } else if (toolName === 'grep') {
+                const lines = result === '(no matches)' ? 0 : result.split('\n').length
+                onToolActivity?.({ tool: 'grep', detail: `"${args.pattern}" (${lines} match${lines !== 1 ? 'es' : ''})` })
+              } else {
+                onToolActivity?.({ tool: toolName, detail: '' })
+              }
             } catch (err: any) {
               this.session.messages.push({ role: 'tool', content: `Error: ${err.message}`, tool_call_id: tc.id })
-              onToken?.(`\n[${tc.function.name}] Error: ${err.message}\n`)
+              status.stop()
             }
-            status.stop()
             toolCallsUsed++
           }
         }
@@ -410,8 +422,9 @@ export class Orchestrator {
             const fileContent = this.executeRead(fp)
             readResults.push(`Contents of \`${fp}\`:\n\`\`\`\n${fileContent}\n\`\`\``)
             readsPerformed++
+            status.stop()
+            onToolActivity?.({ tool: 'read', detail: fp })
           }
-          status.stop()
 
           const skippedDupes = readRequests.filter(fp => readFilesSet.has(fp) && !newReads.includes(fp))
           let readMsg = readResults.join('\n\n')

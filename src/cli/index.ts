@@ -126,6 +126,9 @@ export class CLI {
   private licensed = false
   private ready = false
   private indexManager: IndexManager
+  private isGenerating = false
+  private promptQueue: string[] = []
+  private hasFirstResponse = false
 
   constructor(provider: LLMProvider, runtime?: RuntimeManager, ready = false) {
     this.orchestrator = new Orchestrator(provider)
@@ -181,6 +184,11 @@ export class CLI {
       if (!t) { rl.prompt(); return }
 
       if (t.startsWith('/')) {
+        if (this.isGenerating) {
+          process.stdout.write(`\n  ${ICON.warning} ${pc.yellow('Commands not available during generation.')}\n`)
+          rl.prompt()
+          return
+        }
         process.stdout.write('\n')
         await this.handleCommand(t, rl)
         rl.prompt()
@@ -199,82 +207,14 @@ export class CLI {
         return
       }
 
-      process.stdout.write('\n')
-      rl.pause()
-      const ac = new AbortController()
-      this.currentAbort = ac
-
-      let escTimer: ReturnType<typeof setTimeout> | null = null
-      let escHinted = false
-
-      const showEscHint = () => {
-        if (escHinted) return
-        escHinted = true
-        process.stderr.write(pc.dim('⏎ ESC again within 7s to cancel\n'))
+      if (this.isGenerating) {
+        this.promptQueue.push(t)
+        process.stdout.write(`  ${pc.dim('◌')} ${pc.dim(`${this.promptQueue.length}.`)} ${pc.dim(t)} ${pc.dim('(queued)')}\n`)
+        rl.prompt()
+        return
       }
 
-      const clearEscHint = () => {
-        if (!escHinted) return
-        escHinted = false
-        process.stderr.write('\x1b[1A\x1b[2K\r')
-      }
-
-      const wasRaw = process.stdin.isRaw
-      try { process.stdin.setRawMode(true) } catch { }
-      process.stdin.resume()
-
-      const onStdinData = (chunk: Buffer) => {
-        if (chunk.length === 1 && chunk[0] === ESC_BYTE) {
-          if (!escHinted) {
-            showEscHint()
-            escTimer = setTimeout(() => { clearEscHint(); escTimer = null }, 7000)
-          } else {
-            clearEscHint()
-            if (escTimer) { clearTimeout(escTimer); escTimer = null }
-            ac.abort()
-          }
-        }
-      }
-
-      process.stdin.on('data', onStdinData)
-
-      try {
-        process.stdout.write('\n')
-        const formatter = new ResponseFormatter((text) => {
-          process.stdout.write(text)
-        })
-        const startTime = Date.now()
-        await this.orchestrator.runStream(t, (token) => {
-          formatter.write(token)
-        }, ac.signal)
-        formatter.flush()
-        const elapsed = Date.now() - startTime
-        clearEscHint()
-
-        process.stdout.write(`\n${pc.dim(formatDuration(elapsed))}\n`)
-
-        const { used, max } = this.orchestrator.getContextUsage()
-        const pct = max > 0 ? Math.round((used / max) * 100) : 0
-        const ctxLabel = `ctx: ${used}/${max} (${pct}%)`
-        const cols = process.stdout.columns || 80
-        const pad = Math.max(0, cols - ctxLabel.length)
-        process.stdout.write(' '.repeat(pad) + pc.dim(ctxLabel) + '\n')
-      } catch (err: any) {
-        clearEscHint()
-        if (err.name === 'AbortError' || err.name === 'CanceledError') {
-          process.stdout.write(pc.yellow('\nInterrupted.\n'))
-        } else {
-          process.stdout.write(pc.red(`\nError: ${err.message}\n`))
-        }
-      } finally {
-        process.stdin.removeListener('data', onStdinData)
-        if (escTimer) { clearTimeout(escTimer); escTimer = null }
-        try { process.stdin.setRawMode(wasRaw ?? false) } catch { }
-        process.stdin.pause()
-        this.currentAbort = null
-      }
-      rl.prompt()
-      rl.resume()
+      await this.runGeneration(t, rl)
     })
 
     rl.on('SIGINT', () => {
@@ -292,6 +232,156 @@ export class CLI {
       process.stdout.write(divider(30) + '\n\n')
       process.exit(0)
     })
+  }
+
+  private async runGeneration(input: string, rl: ReturnType<typeof createInterface>): Promise<void> {
+    this.isGenerating = true
+    rl.pause()
+
+    await this.executeSingleGeneration(input)
+
+    while (this.promptQueue.length > 0) {
+      const next = this.promptQueue[0]
+
+      if (this.promptQueue.length > 1) {
+        process.stdout.write(`\n  ${pc.dim('◌ Remaining:')}\n`)
+        for (let i = 1; i < this.promptQueue.length; i++) {
+          process.stdout.write(`  ${pc.dim(`${i}.`)} ${pc.dim(this.promptQueue[i])}\n`)
+        }
+      }
+
+      for (let i = 5; i > 0; i--) {
+        process.stdout.write(`\r  ${pc.dim(`Processing next in ${i}s...`)}\x1b[K`)
+        await new Promise(r => setTimeout(r, 1000))
+      }
+      process.stdout.write('\x1b[2K\r')
+
+      this.promptQueue.shift()
+      process.stdout.write(`\n${prompt(this.licensed, this.ready)}${next}\n`)
+      await this.executeSingleGeneration(next)
+    }
+
+    this.isGenerating = false
+    rl.prompt()
+    rl.resume()
+  }
+
+  private async executeSingleGeneration(input: string): Promise<void> {
+    const ac = new AbortController()
+    this.currentAbort = ac
+
+    process.stdout.write('\n')
+
+    const wasRaw = process.stdin.isRaw
+    try { process.stdin.setRawMode(true) } catch { }
+    process.stdin.resume()
+
+    let queueInputBuffer = ''
+    let showedQueuePrompt = false
+    let escTimer: ReturnType<typeof setTimeout> | null = null
+    let escHinted = false
+
+    const showEscHint = () => {
+      if (escHinted) return
+      escHinted = true
+      process.stderr.write(pc.dim('⏎ ESC again within 7s to cancel\n'))
+    }
+
+    const clearEscHint = () => {
+      if (!escHinted) return
+      escHinted = false
+      process.stderr.write('\x1b[1A\x1b[2K\r')
+    }
+
+    const onStdinData = (chunk: Buffer) => {
+      for (const byte of chunk) {
+        if (byte === ESC_BYTE) {
+          if (!escHinted) {
+            showEscHint()
+            escTimer = setTimeout(() => { clearEscHint(); escTimer = null }, 7000)
+          } else {
+            clearEscHint()
+            if (escTimer) { clearTimeout(escTimer); escTimer = null }
+            ac.abort()
+          }
+        } else if (byte === 13 || byte === 10) {
+          const text = queueInputBuffer.trim()
+          if (text) {
+            this.promptQueue.push(text)
+            if (showedQueuePrompt) {
+              process.stdout.write('\n')
+            }
+            process.stdout.write(`  ${pc.dim('◌')} ${pc.dim(`${this.promptQueue.length}.`)} ${pc.dim(text)} ${pc.dim('(queued)')}\n`)
+          }
+          queueInputBuffer = ''
+          showedQueuePrompt = false
+        } else if (byte === 127 || byte === 8) {
+          if (queueInputBuffer.length > 0) {
+            queueInputBuffer = queueInputBuffer.slice(0, -1)
+            process.stdout.write('\b \b')
+          }
+        } else if (byte >= 32 && byte < 127) {
+          if (!showedQueuePrompt) {
+            process.stdout.write(`\n${prompt(this.licensed, this.ready)}`)
+            showedQueuePrompt = true
+          }
+          queueInputBuffer += String.fromCharCode(byte)
+          process.stdout.write(String.fromCharCode(byte))
+        }
+      }
+    }
+
+    process.stdin.on('data', onStdinData)
+
+    try {
+      const formatter = new ResponseFormatter((text) => {
+        process.stdout.write(text)
+      })
+      const startTime = Date.now()
+      await this.orchestrator.runStream(input, (token) => {
+        formatter.write(token)
+      }, ac.signal, (activity) => {
+        this.renderToolActivity(activity)
+      })
+      formatter.flush()
+      const elapsed = Date.now() - startTime
+      clearEscHint()
+
+      process.stdout.write(`\n${pc.dim(formatDuration(elapsed))}\n`)
+
+      this.hasFirstResponse = true
+      const { used, max } = this.orchestrator.getContextUsage()
+      const pct = max > 0 ? Math.round((used / max) * 100) : 0
+      const ctxLabel = `ctx: ${used}/${max} (${pct}%)`
+      const cols = process.stdout.columns || 80
+      const pad = Math.max(0, cols - ctxLabel.length)
+      process.stdout.write(' '.repeat(pad) + pc.dim(ctxLabel) + '\n')
+    } catch (err: any) {
+      clearEscHint()
+      if (err.name === 'AbortError' || err.name === 'CanceledError') {
+        process.stdout.write(pc.yellow('\nInterrupted.\n'))
+      } else {
+        process.stdout.write(pc.red(`\nError: ${err.message}\n`))
+      }
+    } finally {
+      process.stdin.removeListener('data', onStdinData)
+      if (escTimer) { clearTimeout(escTimer); escTimer = null }
+      try { process.stdin.setRawMode(wasRaw ?? false) } catch { }
+      process.stdin.pause()
+      this.currentAbort = null
+    }
+  }
+
+  private renderToolActivity(activity: { tool: string; detail: string }): void {
+    if (activity.tool === 'read') {
+      process.stdout.write(`  ${pc.dim('→')} ${pc.dim('Read')} ${pc.dim(activity.detail)}\n`)
+    } else if (activity.tool === 'glob') {
+      process.stdout.write(`  ${pc.dim('✱')} ${pc.dim('Glob')} ${pc.dim(activity.detail)}\n`)
+    } else if (activity.tool === 'grep') {
+      process.stdout.write(`  ${pc.dim('⊕')} ${pc.dim('Grep')} ${pc.dim(activity.detail)}\n`)
+    } else {
+      process.stdout.write(`  ${pc.dim('⚙')} ${pc.dim(activity.tool)} ${pc.dim(activity.detail)}\n`)
+    }
   }
 
   private printLicenseError(code: string): void {
